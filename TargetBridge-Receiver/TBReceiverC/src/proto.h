@@ -7,6 +7,9 @@
  * type 0x11 = display profile (JSON)
  * type 0x12 = create session ack (JSON)
  * type 0x13 = ui language update (JSON)
+ * type 0x14 = connection challenge, Receiver to Sender (JSON)
+ * type 0x15 = signed answer, Sender to Receiver (JSON)
+ * type 0x16 = result, Receiver to Sender (JSON); see "Approved Macs" below
  * type 0x20 = parameter sets (H.264: SPS/PPS; HEVC: VPS/SPS/PPS)
  *   payload = [1 byte codec marker: 1=H.264, 2=HEVC][1 byte count]
  *             then for each set: [4 bytes BE uint32 size][size bytes]
@@ -57,6 +60,17 @@
 #define TB_PKT_DISPLAY_PROFILE  0x11
 #define TB_PKT_CREATE_SESSION_ACK 0x12
 #define TB_PKT_UI_LANGUAGE      0x13
+/* Approved Macs (pairing.h). A Receiver that accepts only approved Macs sends
+ * 0x14 instead of its display profile and ignores everything but 0x15 until
+ * the Sender has proved who it is; then it sends 0x16 and the profile.
+ *   0x14 {"version":1,"nonce":hex,"receiverID":"..."}
+ *   0x15 {"publicKey":hex,"signature":hex,"codeSignature":hex,"senderName":"..."}
+ *   0x16 {"status":"...","retryAfterSeconds":n}  (tb_pairing_status_name)
+ * Senders that can do this put "pairing":1 into their hello. The numbers are
+ * unused upstream and in its open pull requests (0x25 and 0x39 are not). */
+#define TB_PKT_AUTH_CHALLENGE   0x14
+#define TB_PKT_AUTH_RESPONSE    0x15
+#define TB_PKT_AUTH_RESULT      0x16
 #define TB_PKT_PARAM_SETS       0x20
 #define TB_PKT_FRAME            0x21
 #define TB_PKT_RAW_FRAME        0x22  /* uncompressed NV12 planes (raw passthrough) */

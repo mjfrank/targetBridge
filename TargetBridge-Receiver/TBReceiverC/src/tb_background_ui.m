@@ -24,6 +24,13 @@ static NSString *const kShowWindowAtStartKey = @"showWindowAtStart";
 @property(nonatomic, strong) NSMenuItem *showAtStartItem;
 @property(nonatomic, strong) NSMenuItem *quitItem;
 @property(nonatomic, strong) NSMenuItem *performanceItem;
+@property(nonatomic, strong) NSMenuItem *approvedItem;        /* "Approved Macs" submenu */
+@property(nonatomic, strong) NSMenuItem *approvedRequiredItem;
+@property(nonatomic, strong) NSMenuItem *approvedEmptyLine;
+@property(nonatomic, strong) NSArray<NSString *> *approvedNames;
+@property(nonatomic) int requestedRemoval;                   /* -1: none */
+@property(nonatomic, strong) NSMenuItem *signinUpdateItem;
+@property(nonatomic) int signinListOutdated;
 @property(nonatomic, strong) NSMenuItem *signinItem;
 @property(nonatomic, strong) NSMenuItem *signinStatusLine;
 @property(nonatomic, strong) NSMenuItem *signinInstallItem;
@@ -100,6 +107,7 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
 
     _policyVisible = -1;
     _requestedPresentation = -1;
+    _requestedRemoval = -1;
     _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSImage *icon = nil;
     if (@available(macOS 11.0, *)) {
@@ -172,6 +180,16 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
     _performanceItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     _performanceItem.submenu = performance;
 
+    /* Which Macs may connect; choosing a name removes that Mac. */
+    NSMenu *approved = [[NSMenu alloc] init];
+    approved.autoenablesItems = NO;
+    _approvedRequiredItem = [self addItemTo:approved action:@selector(toggleRequireApproved:)];
+    [approved addItem:NSMenuItem.separatorItem];
+    _approvedEmptyLine = [approved addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    _approvedEmptyLine.enabled = NO;
+    _approvedItem = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    _approvedItem.submenu = approved;
+
     /* Experimental: show a Mac's picture at the sign-in window. Nothing is
      * installed until the user chooses Install. */
     NSMenu *signin = [[NSMenu alloc] init];
@@ -180,6 +198,7 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
     _signinStatusLine.enabled = NO;
     [signin addItem:NSMenuItem.separatorItem];
     _signinInstallItem = [self addItemTo:signin action:@selector(installSignin:)];
+    _signinUpdateItem = [self addItemTo:signin action:@selector(updateSigninList:)];
     _signinUninstallItem = [self addItemTo:signin action:@selector(uninstallSignin:)];
     [signin addItem:NSMenuItem.separatorItem];
     _signinHelpItem = [self addItemTo:signin action:@selector(signinHelp:)];
@@ -201,6 +220,32 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
     self.actions |= TB_BACKGROUND_UI_SIGNIN_INSTALL;
 }
 
+- (void)updateSigninList:(id)sender {
+    self.actions |= TB_BACKGROUND_UI_SIGNIN_UPDATE_LIST;
+}
+
+- (void)toggleRequireApproved:(id)sender {
+    self.actions |= TB_BACKGROUND_UI_TOGGLE_REQUIRE_APPROVED;
+}
+
+- (void)removeApproved:(NSMenuItem *)sender {
+    self.requestedRemoval = (int)sender.tag;
+    self.actions |= TB_BACKGROUND_UI_REMOVE_APPROVED;
+}
+
+/* One "Remove <name>…" item per approved Mac, below the separator. */
+- (void)rebuildApprovedItems {
+    NSMenu *menu = self.approvedItem.submenu;
+    while (menu.numberOfItems > 3) [menu removeItemAtIndex:3];
+    self.approvedEmptyLine.hidden = self.approvedNames.count > 0;
+    for (NSUInteger i = 0; i < self.approvedNames.count; i++) {
+        NSMenuItem *item = [self addItemTo:menu action:@selector(removeApproved:)];
+        item.title = [tb_ui_text("receiver.approved.remove_item")
+            stringByReplacingOccurrencesOfString:@"%{mac}" withString:self.approvedNames[i]];
+        item.tag = (NSInteger)i;
+    }
+}
+
 - (void)uninstallSignin:(id)sender {
     self.actions |= TB_BACKGROUND_UI_SIGNIN_UNINSTALL;
 }
@@ -210,8 +255,11 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
 }
 
 - (void)refreshSigninItems {
-    self.signinStatusLine.title = tb_ui_text(self.signinInstalled ? "receiver.signin.installed"
-                                                                   : "receiver.signin.not_installed");
+    const BOOL outdated = self.signinInstalled && self.signinListOutdated;
+    self.signinStatusLine.title = tb_ui_text(outdated ? "receiver.signin.list_outdated"
+                                             : self.signinInstalled ? "receiver.signin.installed"
+                                                                    : "receiver.signin.not_installed");
+    self.signinUpdateItem.enabled = outdated;
     self.signinInstallItem.enabled = !self.signinInstalled;
     self.signinUninstallItem.enabled = self.signinInstalled;
 }
@@ -377,7 +425,12 @@ static NSImage *tb_background_ui_drawn_display_icon(void) {
     self.signinInstallItem.title = tb_ui_text("receiver.signin.install");
     self.signinUninstallItem.title = tb_ui_text("receiver.signin.uninstall");
     self.signinHelpItem.title = tb_ui_text("receiver.signin.how_to_use");
+    self.signinUpdateItem.title = tb_ui_text("receiver.signin.update_list");
     [self refreshSigninItems];
+    self.approvedItem.title = tb_ui_text("receiver.approved.menu");
+    self.approvedRequiredItem.title = tb_ui_text("receiver.approved.required");
+    self.approvedEmptyLine.title = tb_ui_text("receiver.approved.none");
+    [self rebuildApprovedItems];
     self.newestFrameItem.title = tb_ui_text("receiver.performance.newest_frame");
     self.wakeOnDataItem.title = tb_ui_text("receiver.performance.wake_on_data");
     self.expertItem.title = tb_ui_text("receiver.expert.menu");
@@ -572,6 +625,30 @@ void tb_background_ui_set_signin_installed(int installed) {
     if (g_background_ui.signinInstalled == (installed ? 1 : 0) && g_background_ui.signinStatusLine.title.length > 0) return;
     g_background_ui.signinInstalled = installed ? 1 : 0;
     [g_background_ui refreshSigninItems];
+}
+
+void tb_background_ui_set_signin_list_outdated(int outdated) {
+    if (!g_background_ui || g_background_ui.signinListOutdated == (outdated ? 1 : 0)) return;
+    g_background_ui.signinListOutdated = outdated ? 1 : 0;
+    [g_background_ui refreshSigninItems];
+}
+
+void tb_background_ui_set_approved_macs(int required, const char *const *names, int count) {
+    if (!g_background_ui) return;
+    g_background_ui.approvedRequiredItem.state = tb_ui_state(required);
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    for (int i = 0; i < count; i++) {
+        [list addObject:[NSString stringWithUTF8String:names[i]] ?: @"Mac"];
+    }
+    g_background_ui.approvedNames = list;
+    [g_background_ui rebuildApprovedItems];
+}
+
+int tb_background_ui_take_removal(void) {
+    if (!g_background_ui) return -1;
+    const int index = g_background_ui.requestedRemoval;
+    g_background_ui.requestedRemoval = -1;
+    return index;
 }
 
 void tb_background_ui_show_message(const char *title, const char *text) {

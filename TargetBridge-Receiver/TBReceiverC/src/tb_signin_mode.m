@@ -76,7 +76,27 @@ static NSString *tb_signin_shell_quote(NSString *value) {
             [value stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
 }
 
-int tb_signin_install(char *error, size_t error_size) {
+/* Shell command (as root) that writes the sign-in screen's list. The names in
+ * it come from other Macs, so the text travels as base64. */
+static NSString *tb_signin_list_command(const char *approved_list) {
+    NSData *data = [NSData dataWithBytes:approved_list length:strlen(approved_list)];
+    NSString *dir = tb_signin_shell_quote(@TB_SIGNIN_LIST_DIR);
+    NSString *list = tb_signin_shell_quote(@TB_SIGNIN_LIST_PATH);
+    NSString *temp = tb_signin_shell_quote(@TB_SIGNIN_LIST_PATH ".new");
+    return [NSString stringWithFormat:
+        @"/usr/bin/install -d -o root -g wheel -m 755 %@ && /bin/rm -f %@ && "
+         "/bin/echo '%@' | /usr/bin/base64 -D > %@ && "
+         "/usr/sbin/chown root:wheel %@ && /bin/chmod 644 %@ && /bin/mv -f %@ %@",
+        dir, temp, [data base64EncodedStringWithOptions:0], temp, temp, temp, temp, list];
+}
+
+int tb_signin_update_list(const char *approved_list, char *error, size_t error_size) {
+    @autoreleasepool {
+        return tb_signin_run_as_admin(tb_signin_list_command(approved_list), error, error_size);
+    }
+}
+
+int tb_signin_install(const char *approved_list, char *error, size_t error_size) {
     @autoreleasepool {
         NSString *executable = NSBundle.mainBundle.executablePath;
         if (executable.length == 0) {
@@ -137,6 +157,7 @@ int tb_signin_install(char *error, size_t error_size) {
             tb_signin_shell_quote(temp), tb_signin_shell_quote(target),
             tb_signin_shell_quote(target), tb_signin_shell_quote(target),
             tb_signin_shell_quote(@TB_SIGNIN_OLD_LOG_PATH)];
+        command = [NSString stringWithFormat:@"%@ && %@", tb_signin_list_command(approved_list), command];
         const int result = tb_signin_run_as_admin(command, error, error_size);
         [NSFileManager.defaultManager removeItemAtPath:temp error:nil];
         if (result == 0) fprintf(stderr, "[signin] installed %s\n", TB_SIGNIN_LAUNCH_AGENT_PATH);
@@ -173,12 +194,13 @@ int tb_signin_uninstall(char *error, size_t error_size) {
             ? [NSString stringWithFormat:@"/usr/bin/pkill -f -- %@ ; ", tb_signin_shell_quote(pattern)]
             : @"";
         NSString *command = [NSString stringWithFormat:
-            @"%@/bin/rm -f %@ ; status=$? ; /bin/rm -f %@ %@ ; "
+            @"%@/bin/rm -f %@ ; status=$? ; /bin/rm -f %@ %@ %@ ; "
              "/bin/rmdir %@ 2>/dev/null ; exit $status",
             stop,
             tb_signin_shell_quote(@TB_SIGNIN_LAUNCH_AGENT_PATH),
             tb_signin_shell_quote(@TB_SIGNIN_LOG_PATH),
             tb_signin_shell_quote(@TB_SIGNIN_OLD_LOG_PATH),
+            tb_signin_shell_quote(@TB_SIGNIN_LIST_PATH),
             tb_signin_shell_quote(@TB_SIGNIN_LOG_DIR)];
         const int result = tb_signin_run_as_admin(command, error, error_size);
         if (result == 0) fprintf(stderr, "[signin] uninstalled %s\n", TB_SIGNIN_LAUNCH_AGENT_PATH);

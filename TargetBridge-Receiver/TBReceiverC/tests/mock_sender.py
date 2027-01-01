@@ -16,6 +16,12 @@ Modes (--mode):
                 the receiver's parser must reject it and disconnect.
     drop        connect, HELLO, send half a packet, then close abruptly —
                 the receiver must return to "waiting for sender".
+    unapproved  connect like a Sender from before pairing — a receiver that
+                accepts only approved Macs must refuse it and send nothing
+                about itself.
+
+The other modes need a receiver that accepts any Mac:
+    ./tbreceiver --windowed -requireApprovedMacs NO
 
 Stdlib only. Example:
     python3 tests/mock_sender.py --mode handshake --duration 3
@@ -32,6 +38,7 @@ import time
 
 # Packet types (src/proto.h)
 PKT_HELLO_RECEIVER = 0x10
+PKT_AUTH_CHALLENGE = 0x14
 PKT_PARAM_SETS = 0x20
 PKT_FRAME = 0x21
 PKT_HEARTBEAT = 0x30
@@ -153,12 +160,37 @@ def stream_video(sock: socket.socket, duration_s: int) -> None:
     print(f"[mock] streamed {frames_sent} frames")
 
 
+def check_refused(sock: socket.socket) -> int:
+    """Read until the receiver closes; only a challenge and a teardown may come."""
+    sock.settimeout(3)
+    data = b""
+    try:
+        while chunk := sock.recv(65536):
+            data += chunk
+    except ConnectionResetError:
+        pass
+    except socket.timeout:
+        print("[mock] ERROR: receiver kept the connection open")
+        return 1
+    types = []
+    while len(data) >= 5:
+        (length,) = struct.unpack(">I", data[:4])
+        types.append(data[4])
+        data = data[4 + length:]
+    print("[mock] receiver sent " + " ".join(f"0x{t:02x}" for t in types))
+    return 0 if types == [PKT_AUTH_CHALLENGE, PKT_TEARDOWN] else 1
+
+
 # ---- modes ------------------------------------------------------------------
 
 def run(args) -> int:
     sock = socket.create_connection((args.host, args.port), timeout=5)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     print(f"[mock] connected to {args.host}:{args.port}")
+    if args.mode == "unapproved":
+        sock.sendall(hello_packet(args.name))
+        with sock:
+            return check_refused(sock)
     time.sleep(0.2)
     drain_receiver(sock)
 
@@ -220,7 +252,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=54321)
-    ap.add_argument("--mode", choices=["handshake", "stream", "hang", "badlen", "drop"], default="handshake")
+    ap.add_argument("--mode", choices=["handshake", "stream", "hang", "badlen", "drop", "unapproved"], default="handshake")
     ap.add_argument("--duration", type=int, default=5, help="seconds (mode-specific)")
     ap.add_argument("--name", default="MockSender")
     return run(ap.parse_args())

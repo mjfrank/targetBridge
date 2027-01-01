@@ -5,6 +5,12 @@ enum TBMonitorPacketType: UInt8 {
     case displayProfile = 0x11
     case createSessionAck = 0x12
     case uiLanguage = 0x13
+    /// Approved Macs (TBPairing.swift): the Receiver's challenge, this Mac's
+    /// signed answer, and the result. Sent instead of the display profile by
+    /// Receivers that accept only approved Macs.
+    case authChallenge = 0x14
+    case authResponse = 0x15
+    case authResult = 0x16
     case paramSets = 0x20
     case frame = 0x21
     case rawFrame = 0x22   // Uncompressed NV12 planes (raw passthrough mode)
@@ -44,6 +50,9 @@ struct TBMonitorHelloReceiver: Codable {
     var codec: String?
     /// Sender app version, so the Receiver can point out a mismatch.
     var appVersion: String?
+    /// 1 when this Sender answers a pairing challenge. Without it the Receiver
+    /// turns the connection away at once.
+    var pairing: Int? = nil
 }
 
 struct TBMonitorDisplayProfile: Codable {

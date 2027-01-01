@@ -78,6 +78,8 @@ enum TBDisplaySenderStatusState {
     case hevcNoFrames
     case noFirstFrame
     case testingCable
+    case pairingCodeRequired(String)
+    case pairingRefused(TBPairingResult, String)
 
     func text(_ language: TBDisplaySenderLanguage) -> String {
         switch self {
@@ -129,6 +131,21 @@ enum TBDisplaySenderStatusState {
             return TBDisplaySenderL10n.text("sender.status.no_first_frame", language)
         case .testingCable:
             return TBDisplaySenderL10n.text("sender.status.testing_cable", language)
+        case let .pairingCodeRequired(receiver):
+            return TBDisplaySenderL10n.text("sender.status.pairing_code_required", language, ["receiver": receiver])
+        case let .pairingRefused(result, receiver):
+            switch result.knownStatus {
+            case .locked:
+                return TBDisplaySenderL10n.text("sender.status.pairing_locked", language, [
+                    "receiver": receiver, "minutes": String(result.retryAfterMinutes)
+                ])
+            case .busy:
+                return TBDisplaySenderL10n.text("sender.status.pairing_busy", language, ["receiver": receiver])
+            case .notApproved:
+                return TBDisplaySenderL10n.text("sender.status.pairing_not_approved", language, ["receiver": receiver])
+            case .accepted, .codeRequired, .wrongCode, .invalid:
+                return TBDisplaySenderL10n.text("sender.status.pairing_failed", language, ["receiver": receiver])
+            }
         }
     }
 }

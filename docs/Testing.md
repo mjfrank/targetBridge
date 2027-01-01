@@ -49,10 +49,15 @@ Python 3) speaks the full wire protocol against a running receiver:
 | `hang`      | idle watchdog: silent sender is reaped after ~10s               |
 | `badlen`    | parser rejects a corrupt `0xFFFFFFFF` length and disconnects    |
 | `drop`      | abrupt mid-packet disconnect returns receiver to waiting        |
+| `unapproved` | a Sender without pairing is refused (needs the check on: `-requireApprovedMacs YES`) |
+
+The mock sender can't pair, so the other modes need a Receiver that accepts any
+Mac: `-requireApprovedMacs NO` turns [the check](Approved-Macs.md) off for that
+launch only. `make test` covers pairing itself.
 
 ```bash
 # terminal 1
-cd TargetBridge-Receiver/TBReceiverC && make && ./tbreceiver --windowed
+cd TargetBridge-Receiver/TBReceiverC && make && ./tbreceiver --windowed -requireApprovedMacs NO
 
 # terminal 2
 python3 TargetBridge-Receiver/TBReceiverC/tests/mock_sender.py --mode stream --duration 5

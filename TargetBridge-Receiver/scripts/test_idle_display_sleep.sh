@@ -24,7 +24,7 @@ if [[ ! -x "$BIN" ]]; then
     exit 2
 fi
 
-TB_LANG=en "$BIN" --windowed >"$LOG" 2>&1 &
+TB_LANG=en "$BIN" --windowed -requireApprovedMacs NO >"$LOG" 2>&1 &
 PID=$!
 for ((i=0; i<50; i++)); do
     kill -0 "$PID"

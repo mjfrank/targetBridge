@@ -29,6 +29,8 @@
 #include "tb_display_tweaks.h"
 #include "tb_background_ui.h"
 #include "tb_signin_mode.h"
+#include "pairing.h"
+#include "tb_pairing_ui.h"
 #include "signin_policy.h"
 #include "tb_i18n.h"
 
@@ -77,6 +79,11 @@
  * session's stream token. */
 #define TB_MAX_DATA_STREAMS 4
 #define TB_DATA_STREAM_HELLO_MAX_BYTES 4096
+
+/* A connection that has not yet proved to be an approved Mac may only send
+ * small packets, and only for this long. */
+#define TB_AUTH_MAX_BYTES  4096
+#define TB_AUTH_TIMEOUT_MS 5000
 
 struct app;
 
@@ -179,6 +186,15 @@ struct app {
      * just a transient probe like a UI-language push). Gates the fullscreen
      * "connecting" splash so a bare/short-lived connection doesn't flash it. */
     int      session_active;
+
+    /* Approved Macs (pairing.h). Nothing a client sends counts before
+     * client_authorized is set. */
+    struct tb_pairing pairing;
+    int      require_approved;
+    int      client_authorized;
+    char     client_key[TB_PAIRING_KEY_SIZE];   /* "" = not checked */
+    char     auth_nonce[TB_PAIRING_NONCE_SIZE];
+    uint64_t auth_started_ms;
 
     char     ip_text[64];
     char     tb_ip_text[64];
@@ -319,6 +335,7 @@ static int tb_receiver_get_clipboard_text(char *dest, size_t size);
 static void tb_receiver_send_clipboard_if_changed(struct app *a);
 static void write_be32(uint8_t *dst, uint32_t value);
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a);
+static void tb_receiver_handle_auth_packet(struct app *a, uint8_t type, const uint8_t *payload, size_t len);
 
 static int tb_receiver_is_valid_language_pref(const char *language_pref) {
     return language_pref &&
@@ -1536,6 +1553,10 @@ static void tb_apply_session_volume(double level) {
 
 static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud) {
     struct app *a = (struct app *)ud;
+    if (!a->client_authorized) {
+        tb_receiver_handle_auth_packet(a, type, payload, len);
+        return;
+    }
     /* Sign-in screen mode: nobody is logged in and the connected device is
      * unknown, so it gets a picture and sound only. Mouse, keyboard and
      * clipboard data and changes to the iMac's volume, brightness, Night
@@ -2412,7 +2433,7 @@ static void tb_receiver_refresh_input_capture(struct app *a) {
 /* Report Night Shift / True Tone back to the sender when they change, so its
  * menu reflects the panel's real state rather than only what it last asked for. */
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a) {
-    if (a->client_fd < 0) return;
+    if (a->client_fd < 0 || !a->client_authorized) return;
 
     const int night = tb_night_shift_supported() ? tb_night_shift_enabled() : 0;
     const int tone  = tb_true_tone_supported() ? tb_true_tone_enabled() : 0;
@@ -2565,6 +2586,8 @@ static void close_client(struct app *a) {
     a->client_fd = -1;
     tb_restore_system_volume();
     a->session_active = 0;
+    a->client_authorized = 0;
+    a->client_key[0] = '\0';
     a->close_requested = 0;
     /* Standard mode returns to the waiting window; background and faceless
      * hide it. */
@@ -2596,6 +2619,133 @@ static void close_client(struct app *a) {
     tb_dec_reset(a->dec);   /* fresh decoder for next session */
     tb_audio_close_for_idle(a);
     fprintf(stderr, "[main] client disconnected\n");
+}
+
+/* ---- Approved Macs ---------------------------------------------------- */
+
+static void tb_receiver_send_json(int fd, uint8_t type, const char *json) {
+    const size_t len = strlen(json);
+    uint8_t packet[5 + 512];
+    if (fd < 0 || len > 512) return;
+    write_be32(packet, (uint32_t)len + 1u);
+    packet[4] = type;
+    memcpy(packet + 5, json, len);
+    (void)send_all(fd, packet, 5u + len);
+}
+
+/* The client may use the Receiver from here on. */
+static void tb_receiver_start_client(struct app *a) {
+    a->client_authorized = 1;
+    a->parser.max_packet = 0;
+    a->reported_night_shift = -1;   /* force one report per session */
+    a->reported_true_tone = -1;
+    a->last_recv_ms = now_ms();
+    SDL_DisableScreenSaver();
+    fprintf(stderr, "[main] client connected\n");
+    tb_connection_log("client_connected", 0);
+    snprintf(a->stream_token, sizeof(a->stream_token), "%08x%08x", arc4random(), arc4random());
+    tb_receiver_refresh_input_capture(a);
+    send_receiver_info(a);
+}
+
+static void tb_receiver_send_challenge(struct app *a) {
+    char json[256];
+    tb_pairing_make_nonce(a->auth_nonce);
+    a->auth_started_ms = now_ms();
+    a->parser.max_packet = TB_AUTH_MAX_BYTES;
+    snprintf(json, sizeof(json), "{\"version\":1,\"nonce\":\"%s\",\"receiverID\":\"%s\"}",
+             a->auth_nonce, a->receiver_id);
+    tb_receiver_send_json(a->client_fd, TB_PKT_AUTH_CHALLENGE, json);
+}
+
+/* Ends a connection that never became a session: no session state to reset,
+ * and nothing changes on screen. */
+static void tb_receiver_drop_unauthorized(struct app *a) {
+    if (a->client_fd >= 0) close(a->client_fd);
+    a->client_fd = -1;
+    a->close_requested = 0;
+    a->auth_nonce[0] = '\0';
+    tb_parser_free(&a->parser);
+    tb_parser_init(&a->parser, on_packet, a);
+}
+
+static void tb_receiver_update_approved_menu(struct app *a) {
+    const char *names[TB_PAIRING_MAX_MACS];
+    for (int i = 0; i < a->pairing.count; i++) names[i] = a->pairing.macs[i].name;
+    tb_background_ui_set_approved_macs(a->require_approved, names, a->pairing.count);
+}
+
+static void tb_receiver_handle_auth_packet(struct app *a, uint8_t type, const uint8_t *payload, size_t len) {
+    if (a->close_requested) return;
+    if (type == TB_PKT_HELLO_RECEIVER) {
+        int pairing = 0;
+        (void)extract_json_int_field(payload, len, "\"pairing\"", &pairing);
+        if (pairing > 0) return;   /* its answer to the challenge follows */
+        /* Before pairing existed: cannot prove who it is. The teardown stops
+         * it from reconnecting over and over. */
+        fprintf(stderr, "[pairing] refused a Sender without pairing support\n");
+        tb_connection_log("refused_old_sender", 0);
+        tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.pairing.old_sender");
+        tb_receiver_send_teardown(a->client_fd, "pairing_required");
+        a->close_requested = 1;
+        return;
+    }
+    if (type != TB_PKT_AUTH_RESPONSE) return;
+
+    char key[TB_PAIRING_KEY_SIZE + 1] = "";
+    char signature[TB_PAIRING_SIGNATURE_SIZE + 1] = "";
+    char code_signature[TB_PAIRING_SIGNATURE_SIZE + 1] = "";
+    char name[128] = "";
+    extract_json_string_field(payload, len, "\"publicKey\"", key, sizeof(key));
+    extract_json_string_field(payload, len, "\"signature\"", signature, sizeof(signature));
+    extract_json_string_field(payload, len, "\"codeSignature\"", code_signature, sizeof(code_signature));
+    extract_json_string_field(payload, len, "\"senderName\"", name, sizeof(name));
+
+    const uint64_t t = now_ms();
+    if (a->signin_mode) (void)tb_pairing_load(&a->pairing);
+    const int count_before = a->pairing.count;
+    const enum tb_pairing_status status =
+        tb_pairing_evaluate(&a->pairing, t, a->auth_nonce, a->receiver_id, key, name,
+                            signature, code_signature);
+    a->auth_nonce[0] = '\0';   /* one answer per challenge */
+    fprintf(stderr, "[pairing] %s\n", tb_pairing_status_name(status));
+    if (a->pairing.count != count_before) tb_receiver_update_approved_menu(a);
+
+    const uint64_t wait_ms = status == TB_PAIRING_LOCKED && a->pairing.locked_until_ms > t
+        ? a->pairing.locked_until_ms - t : 0;
+    char json[96];
+    snprintf(json, sizeof(json), "{\"status\":\"%s\",\"retryAfterSeconds\":%llu}",
+             tb_pairing_status_name(status), (unsigned long long)((wait_ms + 999) / 1000));
+    tb_receiver_send_json(a->client_fd, TB_PKT_AUTH_RESULT, json);
+    if (status == TB_PAIRING_ACCEPTED) {
+        snprintf(a->client_key, sizeof(a->client_key), "%s", key);
+        tb_receiver_start_client(a);
+    } else {
+        a->close_requested = 1;
+    }
+}
+
+/* Ends a running session whose Mac is not (or no longer) approved. */
+static void tb_receiver_enforce_approval(struct app *a) {
+    if (!a->require_approved || a->client_fd < 0 || !a->client_authorized) return;
+    if (a->client_key[0] && tb_pairing_find(&a->pairing, a->client_key) >= 0) return;
+    fprintf(stderr, "[pairing] ending the session of a Mac that is not approved\n");
+    tb_receiver_send_teardown(a->client_fd, "pairing_required");
+    close_client(a);
+}
+
+/* Runs an install or update step for the sign-in screen with the user's list. */
+static int tb_receiver_signin_list_step(struct app *a, int install, char *error, size_t error_size) {
+    static char list[TB_PAIRING_MAX_MACS * sizeof(struct tb_paired_mac) + 1];
+    if (tb_pairing_list_text(&a->pairing, list, sizeof(list)) < 0) return -1;
+    return install ? tb_signin_install(list, error, error_size)
+                   : tb_signin_update_list(list, error, error_size);
+}
+
+static int tb_receiver_signin_list_outdated(const struct app *a) {
+    static struct tb_pairing installed;
+    tb_pairing_init(&installed, TB_SIGNIN_LIST_PATH, 0, 0);
+    return !tb_pairing_same_macs(&a->pairing, &installed);
 }
 
 /* Build the display string for the host/IP line of the status screen.
@@ -2768,6 +2918,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[signin] sign-in screen mode (experimental)\n");
     }
     a.window_requested = a.show_window_at_start;
+    {
+        /* The sign-in screen has its own list, which only administrators can
+         * change, and always asks for approved Macs. */
+        char list_path[PATH_MAX] = "";
+        if (a.signin_mode) {
+            snprintf(list_path, sizeof(list_path), "%s", TB_SIGNIN_LIST_PATH);
+        } else {
+            const char *home = getenv("HOME");
+            tb_receiver_ensure_settings_dir();
+            if (home && *home) {
+                snprintf(list_path, sizeof(list_path),
+                         "%s/Library/Application Support/TargetBridge Receiver/approved-macs", home);
+            }
+        }
+        tb_pairing_init(&a.pairing, list_path, a.signin_mode ? 0 : getuid(), !a.signin_mode);
+        a.require_approved = a.signin_mode ? 1 : tb_pref_get("requireApprovedMacs", 1);
+        fprintf(stderr, "[pairing] %s, %d approved\n",
+                a.require_approved ? "approved Macs only" : "any Mac may connect", a.pairing.count);
+    }
     a.perf_newest_frame = tb_pref_get("perfNewestFrameOnly", 1);
     a.perf_wake_on_data = tb_pref_get("perfWakeOnData", 1);
     a.video_renderer = tb_pref_get_int("videoRenderer", TB_DISP_RENDERER_TARGETBRIDGE);
@@ -2790,6 +2959,7 @@ int main(int argc, char **argv) {
         tb_signin_prepare_windows();
     } else {
         tb_background_ui_install();
+        tb_receiver_update_approved_menu(&a);
     }
 
     /* SDL starts with screen-saver inhibition enabled. A Receiver that has not
@@ -2881,7 +3051,7 @@ int main(int argc, char **argv) {
         if (ui_actions & (TB_BACKGROUND_UI_SIGNIN_INSTALL | TB_BACKGROUND_UI_SIGNIN_UNINSTALL)) {
             const int install = (ui_actions & TB_BACKGROUND_UI_SIGNIN_INSTALL) != 0;
             char error[256] = {0};
-            const int result = install ? tb_signin_install(error, sizeof(error))
+            const int result = install ? tb_receiver_signin_list_step(&a, 1, error, sizeof(error))
                                        : tb_signin_uninstall(error, sizeof(error));
             if (result == 0) {
                 tb_background_ui_show_message(
@@ -2894,6 +3064,33 @@ int main(int argc, char **argv) {
                 tb_background_ui_show_message(tb_i18n_get("receiver.signin.failed_title"), error);
             }
             tb_background_ui_set_signin_installed(tb_signin_installed());
+        }
+        if (ui_actions & TB_BACKGROUND_UI_TOGGLE_REQUIRE_APPROVED) {
+            a.require_approved = !a.require_approved;
+            tb_pref_set("requireApprovedMacs", a.require_approved);
+            tb_receiver_update_approved_menu(&a);
+            tb_receiver_enforce_approval(&a);
+        }
+        int update_signin_list = (ui_actions & TB_BACKGROUND_UI_SIGNIN_UPDATE_LIST) != 0;
+        if (ui_actions & TB_BACKGROUND_UI_REMOVE_APPROVED) {
+            const int index = tb_background_ui_take_removal();
+            if (index >= 0 && index < a.pairing.count &&
+                tb_pairing_ui_confirm_removal(a.pairing.macs[index].name)) {
+                if (tb_pairing_remove(&a.pairing, index) != 0) {
+                    fprintf(stderr, "[pairing] the list could not be saved\n");
+                }
+                tb_receiver_update_approved_menu(&a);
+                tb_receiver_enforce_approval(&a);
+                /* Take the access away at the sign-in screen as well. */
+                if (tb_signin_installed()) update_signin_list = 1;
+            }
+        }
+        if (update_signin_list) {
+            char error[256] = {0};
+            if (tb_receiver_signin_list_step(&a, 0, error, sizeof(error)) < 0) {
+                tb_background_ui_show_message(tb_i18n_get("receiver.signin.failed_title"), error);
+            }
+            tb_background_ui_set_signin_list_outdated(tb_receiver_signin_list_outdated(&a));
         }
         if (ui_actions & TB_BACKGROUND_UI_SIGNIN_HELP) {
             /* The same notes as after installing. */
@@ -2948,7 +3145,13 @@ int main(int argc, char **argv) {
         uint64_t t = now_ms();
 
         if (t - a.last_ip_check_ms >= 1000) {
-            if (!a.signin_mode) tb_background_ui_set_signin_installed(tb_signin_installed());
+            if (!a.signin_mode) {
+                const int installed = tb_signin_installed();
+                tb_background_ui_set_signin_installed(installed);
+                if (installed) {
+                    tb_background_ui_set_signin_list_outdated(tb_receiver_signin_list_outdated(&a));
+                }
+            }
             char refreshed_tb_ip[64] = {0};
             char refreshed_usb_ip[64] = {0};
             char refreshed_net_ip[64] = {0};
@@ -3015,18 +3218,20 @@ int main(int argc, char **argv) {
                 a.client_fd = c;
                 a.have_video_frame = 0;
                 a.session_active = 0;
-                a.reported_night_shift = -1;   /* force one report per session */
-                a.reported_true_tone = -1;
+                a.client_authorized = 0;
+                a.client_key[0] = '\0';
                 a.last_recv_ms = t;
-                SDL_DisableScreenSaver();
-                fprintf(stderr, "[main] client connected\n");
-                tb_connection_log("client_connected", 0);
                 tb_parser_free(&a.parser);
                 tb_parser_init(&a.parser, on_packet, &a);
-                snprintf(a.stream_token, sizeof(a.stream_token), "%08x%08x",
-                         arc4random(), arc4random());
-                tb_receiver_refresh_input_capture(&a);
-                send_receiver_info(&a);
+                if (a.require_approved) tb_receiver_send_challenge(&a);
+                else tb_receiver_start_client(&a);
+            }
+        } else if (!a.client_authorized) {
+            /* Waiting for the answer to the challenge. */
+            const int drain_result = drain_socket(&a);
+            if (!a.client_authorized &&
+                (drain_result < 0 || a.close_requested || t - a.auth_started_ms > TB_AUTH_TIMEOUT_MS)) {
+                tb_receiver_drop_unauthorized(&a);
             }
         } else {
             /* Only a real session (hello received) has data streams. During a
@@ -3071,6 +3276,15 @@ int main(int argc, char **argv) {
                         close_client(&a);
                     }
                 }
+            }
+        }
+
+        if (!a.signin_mode) {
+            if (tb_pairing_ui_take_cancel()) tb_pairing_cancel(&a.pairing, t);
+            if (a.require_approved && tb_pairing_pending(&a.pairing, t)) {
+                tb_pairing_ui_show(a.pairing.pending.name, a.pairing.code);
+            } else {
+                tb_pairing_ui_hide();
             }
         }
 

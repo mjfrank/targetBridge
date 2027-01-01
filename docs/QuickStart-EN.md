@@ -71,6 +71,7 @@ Write down the IP address shown in the startup window.
 4. Choose `Extended display` to use the iMac as a separate desktop, or `Mirror MacBook` to duplicate the MacBook screen
 5. Enter that IP in the `Receiver IP` field
 6. Press `Connect`
+7. The first time, enter the six-digit code the iMac shows. See [Approved Macs](Approved-Macs.md)
 
 When the first frame arrives, the receiver switches to fullscreen automatically.
 

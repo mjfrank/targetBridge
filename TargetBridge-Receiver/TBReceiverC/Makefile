@@ -41,11 +41,11 @@ LDFLAGS  += $(shell $(PKG) --libs libavcodec libavutil libswscale sdl2)
 
 UNAME_S  := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-LDFLAGS  += -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework CoreServices -framework CoreAudio -framework SystemConfiguration -framework Metal -framework QuartzCore -lcompression
+LDFLAGS  += -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework CoreServices -framework CoreAudio -framework SystemConfiguration -framework Security -framework Metal -framework QuartzCore -lcompression
 endif
 
-C_SRC = src/main.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/raw_regions.c src/version_check.c src/tb_i18n.c src/connection_log.c $(CODEC_DIR)/tb_dpcm.c
-OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m src/tb_background_ui.m src/tb_metal_view.m src/tb_signin_mode.m src/tb_idle_wait.m
+C_SRC = src/main.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/raw_regions.c src/version_check.c src/tb_i18n.c src/connection_log.c src/pairing.c src/pairing_verify.c $(CODEC_DIR)/tb_dpcm.c
+OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m src/tb_background_ui.m src/tb_metal_view.m src/tb_signin_mode.m src/tb_idle_wait.m src/tb_pairing_ui.m
 OBJ = $(C_SRC:.c=.o) $(OBJC_SRC:.m=.o)
 BIN = tbreceiver
 
@@ -61,7 +61,7 @@ $(BIN): $(OBJ)
 	$(CC) $(CFLAGS) -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_RAW_REGIONS_BIN) $(TEST_VERSION_CHECK_BIN) test_status_layout test_monitor_shield test_parser_yield test_connection_log test_receive_buffer test_color_space test_dpcm test_signin_policy
+	rm -f $(OBJ) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_RAW_REGIONS_BIN) $(TEST_VERSION_CHECK_BIN) test_status_layout test_monitor_shield test_parser_yield test_connection_log test_receive_buffer test_color_space test_dpcm test_pairing test_signin_policy
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -119,7 +119,11 @@ test_signin_policy: tests/test_signin_policy.c src/signin_policy.h src/proto.h
 test_receive_buffer: tests/test_receive_buffer.c src/net.c src/net.h src/proto.h
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_receive_buffer.c src/net.c $(TEST_LDFLAGS) -o $@
 
-test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_RAW_REGIONS_BIN) $(TEST_VERSION_CHECK_BIN) test_status_layout test_parser_yield test_connection_log test_receive_buffer test_color_space test_dpcm test_signin_policy
+# Approved Macs: signatures, codes and the list file.
+test_pairing: tests/test_pairing.c src/pairing.c src/pairing_verify.c src/pairing.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_pairing.c src/pairing.c src/pairing_verify.c -framework CoreFoundation -framework Security -o $@
+
+test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_RAW_REGIONS_BIN) $(TEST_VERSION_CHECK_BIN) test_status_layout test_parser_yield test_connection_log test_receive_buffer test_color_space test_dpcm test_pairing test_signin_policy
 	./$(TEST_BIN)
 	./$(TEST_INPUT_QUEUE_BIN)
 	./$(TEST_IDLE_WATCHDOG_BIN)
@@ -132,6 +136,7 @@ test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEI
 	./test_receive_buffer
 	./test_color_space
 	./test_dpcm
+	./test_pairing
 	./test_signin_policy
 
 # AppKit lifecycle coverage requires a logged-in macOS GUI session.

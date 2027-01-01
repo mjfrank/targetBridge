@@ -9,6 +9,9 @@
 #   3. hang          -> idle watchdog reaps a silent sender (~10s)
 #   4. stream        -> real H.264 decode (skipped without ffmpeg CLI or
 #                       with --no-stream)
+#   5. unapproved    -> with "accept only approved Macs", a Sender without
+#                       pairing is refused
+# Phases 1 to 4 run with that setting off, for this launch only.
 #
 # Needs a GUI session (SDL window) and the receiver build deps
 # (brew install ffmpeg sdl2 pkgconf). Exits non-zero on any failed phase.
@@ -53,7 +56,7 @@ fi
 pass "build"
 
 phase "Launch receiver (windowed, log -> $LOG)"
-TB_LANG=en "$SRC/tbreceiver" --windowed 2>"$LOG" &
+TB_LANG=en "$SRC/tbreceiver" --windowed -requireApprovedMacs NO 2>"$LOG" &
 RECEIVER_PID=$!
 sleep 2
 if ! kill -0 "$RECEIVER_PID" 2>/dev/null; then
@@ -86,6 +89,15 @@ else
     expect_log "param sets changed, opening decoder" "decoder accepted param sets"
     expect_log "[disp] texture " "receiver rendered decoded video"
 fi
+
+phase "Phase 5: Sender without pairing"
+kill "$RECEIVER_PID" 2>/dev/null; wait "$RECEIVER_PID" 2>/dev/null
+TB_LANG=en "$SRC/tbreceiver" --windowed -requireApprovedMacs YES 2>"$LOG" &
+RECEIVER_PID=$!
+sleep 2
+python3 "$MOCK" --mode unapproved && pass "only a challenge and a teardown sent" || fail "unapproved Sender was not refused"
+expect_log "[pairing] refused a Sender without pairing support" "receiver refused it"
+if grep -qF "[main] hello from sender" "$LOG"; then fail "receiver started a session"; fi
 
 print ""
 if (( FAILURES == 0 )); then

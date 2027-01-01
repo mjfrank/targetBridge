@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import CoreMedia
+import CryptoKit
 import CoreVideo
 import Darwin
 import Foundation
@@ -2200,6 +2201,10 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
     private var dataConnections: [NWConnection] = []
     private let connectionQueue = DispatchQueue(label: "fd.tbmonitor.sender.connection", qos: .userInteractive)
     private var recvBuffer = Data()
+    /// The code typed for the Receiver, used for the next challenge only.
+    private var pairingCode: String?
+    /// Replaced in tests, which must not touch this Mac's own key.
+    var pairingKey: () -> P256.Signing.PrivateKey = { TBPairing.key }
 
     private var session = ReceiverBackedVirtualDisplaySession()
     private let audioConverter = SBAudioConverter()
@@ -2489,6 +2494,8 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
 
     func connect() {
         guard connection == nil, !receiverIP.isEmpty, !localInterfaceIP.isEmpty else { return }
+        // The code window is open: wait for the code instead of asking again.
+        guard !TBPairingPrompt.shared.isOpen(id) else { return }
         autoConnectSuspended = false
         endedByReceiver = false
         cancelKeepAliveReconnect()
@@ -2579,7 +2586,8 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
     }
 
     func startCableTest() {
-        guard !isCableTesting, !isConnected, !receiverIP.isEmpty else { return }
+        guard !isCableTesting, !isConnected, !receiverIP.isEmpty,
+              !TBPairingPrompt.shared.isOpen(id) else { return }
         isCableTesting = true
         cableTestResult = nil
         isCableTestConnection = true
@@ -2701,6 +2709,7 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
         completion: (@MainActor @Sendable () -> Void)? = nil
     ) {
         TBSenderAutomation.suspendAutomaticReconnectAfterUserStop()
+        TBPairingPrompt.shared.close(id)
         autoConnectSuspended = true
         cancelKeepAliveReconnect()
         stop(
@@ -2714,6 +2723,7 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
     /// Internal retry stop. Unlike a GUI Stop, this must not disable the
     /// LaunchAgent marker that represents the user's monitor-mode choice.
     func stopForAutomaticReconnect() {
+        guard !TBPairingPrompt.shared.isOpen(id) else { return }
         stop(
             resetStatusTo: .stopped,
             persistArrangement: false,
@@ -2801,6 +2811,7 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
         isStreaming = false
         isCableTesting = false
         isCableTestConnection = false
+        pairingCode = nil
         if let status {
             setStatus(status)
         }
@@ -2946,7 +2957,8 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
                 captureWidth: preset.width,
                 captureHeight: preset.height,
                 codec: codecName(for: helloCodecType),
-                appVersion: TBDisplaySenderBuildInfo.marketingVersion
+                appVersion: TBDisplaySenderBuildInfo.marketingVersion,
+                pairing: TBPairing.version
             )
         ) else { return }
         send(packet)
@@ -3092,6 +3104,10 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
     private func drainPacketsOrThrow() throws {
         while let (type, payload) = try TBMonitorProtocol.drainPacket(from: &recvBuffer) {
             switch type {
+            case .authChallenge:
+                answerPairingChallenge(payload)
+            case .authResult:
+                guard handlePairingResult(payload) else { return }
             case .displayProfile:
                 handleDisplayProfile(payload)
             case .inputEvent:
@@ -3505,6 +3521,66 @@ final class TBDisplaySenderSession: NSObject, ObservableObject, Identifiable, @u
         if injectedShiftDown   { m |= TBInputShortcut.shift }
         if injectedCommandDown { m |= TBInputShortcut.command }
         return m
+    }
+
+    /// The Receiver accepts only approved Macs and wants to know who this is.
+    private func answerPairingChallenge(_ payload: Data) {
+        let code = pairingCode
+        guard let challenge = TBMonitorProtocol.decodeJSON(TBPairingChallenge.self, from: payload),
+              let response = TBPairing.response(
+                to: challenge, code: code,
+                senderName: Host.current().localizedName ?? "Mac", key: pairingKey()
+              ),
+              let packet = TBMonitorProtocol.makeJSONPacket(type: .authResponse, value: response)
+        else {
+            TBLog.connection.error("pairing: unusable challenge")
+            refusePairing(TBPairingResult(status: TBPairingResult.Status.invalid.rawValue))
+            return
+        }
+        send(packet)
+    }
+
+    /// Returns false when the connection was ended.
+    private func handlePairingResult(_ payload: Data) -> Bool {
+        let result = TBMonitorProtocol.decodeJSON(TBPairingResult.self, from: payload)
+            ?? TBPairingResult(status: TBPairingResult.Status.invalid.rawValue)
+        TBLog.connection.notice("pairing: \(result.status, privacy: .public)")
+        switch result.knownStatus {
+        case .accepted:
+            pairingCode = nil
+            return true
+        case .wrongCode:
+            askForPairingCode(notice: .wrongCode)
+        case .codeRequired:
+            // A code was sent, but the Receiver already shows a new one.
+            askForPairingCode(notice: pairingCode == nil ? .none : .expired)
+        case .locked, .busy, .notApproved, .invalid:
+            refusePairing(result)
+        }
+        return false
+    }
+
+    private func refusePairing(_ result: TBPairingResult) {
+        // "Connect automatically" keeps trying where that can succeed by itself:
+        // another Mac finishes pairing, or somebody logs in on an iMac whose
+        // sign-in screen doesn't know this Mac.
+        let canResolveItself = [.busy, .notApproved].contains(result.knownStatus)
+        stop(resetStatusTo: .pairingRefused(result, receiverDisplayName), allowKeepAlive: canResolveItself)
+    }
+
+    private func askForPairingCode(notice: TBPairingPrompt.Notice) {
+        let wasCableTest = isCableTestConnection
+        let receiver = receiverDisplayName
+        stop(resetStatusTo: .pairingCodeRequired(receiver), allowKeepAlive: false)
+        TBPairingPrompt.shared.show(
+            sessionID: id, receiver: receiver, notice: notice, language: language,
+            onCode: { [weak self] code in
+                guard let self, self.connection == nil else { return }
+                self.pairingCode = code
+                if wasCableTest { self.startCableTest() } else { self.connect() }
+            },
+            onCancel: { [weak self] in self?.stop() }
+        )
     }
 
     private func handleDisplayProfile(_ payload: Data) {

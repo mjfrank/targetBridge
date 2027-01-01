@@ -30,6 +30,11 @@
 /* tb_signin_install: the Receiver is not in /Applications. */
 #define TB_SIGNIN_NOT_IN_APPLICATIONS (-2)
 
+/* The Macs the sign-in screen accepts: a copy of the user's approved list that
+ * only administrators can change (pairing.h). Without it no Mac is accepted. */
+#define TB_SIGNIN_LIST_DIR           "/Library/Application Support/TargetBridge Receiver"
+#define TB_SIGNIN_LIST_PATH          TB_SIGNIN_LIST_DIR "/approved-macs"
+
 /* This process runs as the sign-in screen instance. */
 void tb_signin_set_active(int active);
 int  tb_signin_active(void);
@@ -49,7 +54,9 @@ int  tb_signin_installed(void);
  * Install returns TB_SIGNIN_NOT_IN_APPLICATIONS, without a password prompt,
  * if this Receiver is not in /Applications. Uninstall stops only the sign-in
  * screen instance that the LaunchAgent started. */
-int  tb_signin_install(char *error, size_t error_size);
+int  tb_signin_install(const char *approved_list, char *error, size_t error_size);
+/* Replaces only the sign-in screen's copy of the approved list. */
+int  tb_signin_update_list(const char *approved_list, char *error, size_t error_size);
 int  tb_signin_uninstall(char *error, size_t error_size);
 
 #endif

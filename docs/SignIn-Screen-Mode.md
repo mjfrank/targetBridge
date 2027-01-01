@@ -44,6 +44,9 @@ that you install and remove from the Receiver's menu.
 
 - On the Mac, connect as usual (or use *Connect automatically* / *Keep
   alive*). The picture appears above the sign-in window.
+- Only [approved Macs](Approved-Macs.md#sign-in-screen-mode) can connect, and
+  new ones can't be approved here. **Install…** copies the list of approved
+  Macs; after approving another Mac, choose **Update approved Macs…**.
 - The iMac's keyboard and mouse never control the Mac in this mode, so
   nobody at the locked iMac can use your Mac.
 - The Mac gets a picture and sound on the iMac and nothing else: mouse,
@@ -70,7 +73,8 @@ that you install and remove from the Receiver's menu.
 - When someone logs in later, it quits at once instead of making macOS wait
   for it, and while no session runs it sleeps at background priority.
 - Installations from before this version: choose **Uninstall…** and
-  **Install…** once, so the LaunchAgent also tells macOS to wait at most
+  **Install…** once. Without it no Mac can connect, because the list of
+  approved Macs is missing. It is also needed so the LaunchAgent also tells macOS to wait at most
   5 seconds (instead of 20) for it when someone logs in, and so the log moves
   out of the shared temporary folder. The other improvements, including the
   ignored input from the network, apply after updating the Receiver app
@@ -83,13 +87,13 @@ that you install and remove from the Receiver's menu.
 Choose **Sign-in screen mode (experimental) → Uninstall…** and enter an
 administrator password. This stops the sign-in screen Receiver, and only
 that one process, and removes
-`/Library/LaunchAgents/com.targetbridge.receiver.signin.plist` and the log;
-the sign-in window behaves exactly as before.
+`/Library/LaunchAgents/com.targetbridge.receiver.signin.plist`, the log and
+the sign-in screen's list of approved Macs; the sign-in window behaves exactly as before.
 
 Without the Receiver, the same in Terminal:
 
 ```bash
-sudo pkill -f -- '/TargetBridgeReceiver( .*)? --login-window( |$)'; sudo rm -f /Library/LaunchAgents/com.targetbridge.receiver.signin.plist
+sudo pkill -f -- '/TargetBridgeReceiver( .*)? --login-window( |$)'; sudo rm -f /Library/LaunchAgents/com.targetbridge.receiver.signin.plist '/Library/Application Support/TargetBridge Receiver/approved-macs'
 ```
 
 ## How it works
@@ -111,21 +115,21 @@ sudo pkill -f -- '/TargetBridgeReceiver( .*)? --login-window( |$)'; sudo rm -f /
 
 ## Security: known limitations
 
-Install this mode only if you trust every device on the networks the iMac is
-connected to, and uninstall it when you don't need it. The points below come
+Uninstall this mode when you don't need it. The points below come
 from a review of the code; they were not tested on real hardware.
 
-- **Any device that can reach the iMac can connect.** The Receiver starts
-  before anyone logs in and listens on all network interfaces, not only
-  Thunderbolt. It does not check who connects: there is no pairing, password
-  or encryption. Such a device can show its picture above the sign-in window
-  and play sound, until someone ends the session with Esc or a double-click
-  on the iMac. It cannot operate the iMac (see below).
+- **The connection is not encrypted.** Only approved Macs can connect, but
+  someone who can read or change the network traffic between the two Macs can
+  see the picture or take over a running connection. The Receiver listens on
+  all network interfaces, not only Thunderbolt. See
+  [what pairing protects](Approved-Macs.md#what-it-protects-and-what-not).
 - **The installer checks the app's location, not its signature.** It accepts
   a Receiver in **Applications** only, but does not verify who signed it.
 
 Closed in this version:
 
+- Only Macs approved beforehand can connect. Before, any device that could
+  reach the iMac could show its picture above the sign-in window.
 - Mouse, keyboard and clipboard data from the network, and changes to the
   iMac's volume, brightness, Night Shift and True Tone, are ignored in this
   mode. Before, only the iMac's own keyboard and mouse were turned off as a
@@ -139,7 +143,7 @@ Closed in this version:
 
 Possible future improvements:
 
-- Pair Sender and Receiver, so that only known Macs can connect.
+- Encrypt the connection.
 - Accept connections only over Thunderbolt or another direct cable, at least
   as an option.
 - Let the installer check the app's signature.

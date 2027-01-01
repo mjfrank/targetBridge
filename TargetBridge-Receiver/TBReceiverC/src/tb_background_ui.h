@@ -21,7 +21,10 @@ enum tb_background_ui_action {
     TB_BACKGROUND_UI_TOGGLE_ZERO_COPY = 1 << 14,
     TB_BACKGROUND_UI_TOGGLE_ENERGY_SAVING = 1 << 15,
     TB_BACKGROUND_UI_TOGGLE_LOW_LATENCY = 1 << 16,
-    TB_BACKGROUND_UI_TOGGLE_DIRECT_VT = 1 << 17
+    TB_BACKGROUND_UI_TOGGLE_DIRECT_VT = 1 << 17,
+    TB_BACKGROUND_UI_TOGGLE_REQUIRE_APPROVED = 1 << 18,
+    TB_BACKGROUND_UI_REMOVE_APPROVED = 1 << 19,
+    TB_BACKGROUND_UI_SIGNIN_UPDATE_LIST = 1 << 20
 };
 
 /* Where "Download update" in the menu bar points. */
@@ -70,6 +73,13 @@ void tb_background_ui_update(int presentation,
 /* Shows a version notice and a "Download update" item in the menu bar;
  * NULL or "" hides both. */
 void tb_background_ui_set_update_notice(const char *text);
+
+/* "Approved Macs" submenu. names[i] belongs to index i. */
+void tb_background_ui_set_approved_macs(int required, const char *const *names, int count);
+/* The Mac picked for removal since the last call, or -1. */
+int  tb_background_ui_take_removal(void);
+/* The sign-in screen has another approved list than the user. */
+void tb_background_ui_set_signin_list_outdated(int outdated);
 
 /* Returns and clears the actions requested since the last call. */
 unsigned int tb_background_ui_take_actions(void);

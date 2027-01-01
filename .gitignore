@@ -31,3 +31,4 @@ test_receive_buffer
 test_signin_policy
 test_dpcm
 test_color_space
+test_pairing
